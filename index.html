@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>نظام الحضور - محطة وادي رسيان</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: Tahoma, Arial, sans-serif; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #f0f4f8;
+      color: #1e293b;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #ffffff;
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+      text-align: center;
+    }
+    h2 { margin: 0 0 6px; font-size: 20px; color: #0f4c81; }
+    .subtitle { margin: 0 0 14px; font-size: 14px; color: #64748b; }
+    .badge {
+      display: inline-block;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      background: #e0f2fe;
+      color: #0369a1;
+      margin-bottom: 14px;
+    }
+    .ip-ltr {
+      direction: ltr;
+      unicode-bidi: isolate;
+      display: inline-block;
+      font-weight: bold;
+    }
+    .camera-box {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 3 / 4;
+      background: #0f172a;
+      border-radius: 14px;
+      overflow: hidden;
+      margin-bottom: 14px;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    canvas { display: none; }
+    button {
+      width: 100%;
+      padding: 14px;
+      border: none;
+      border-radius: 12px;
+      font-size: 16px;
+      font-weight: bold;
+      color: #ffffff;
+      background: #0f766e;
+      cursor: pointer;
+      margin-top: 8px;
+    }
+    button.secondary { background: #0284c7; }
+    button.close-btn { background: #1e293b; }
+    button:disabled { background: #94a3b8; cursor: not-allowed; }
+    .msg {
+      margin-top: 14px;
+      padding: 12px;
+      border-radius: 10px;
+      font-size: 14px;
+      line-height: 1.6;
+      white-space: pre-line;
+      display: none;
+    }
+    .msg.error { display: block; background: #fee2e2; color: #991b1b; }
+    .msg.success { display: block; background: #dcfce7; color: #166534; }
+    .msg.info { display: block; background: #e0f2fe; color: #075985; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>محطة وادي رسيان للمياه</h2>
+    <p class="subtitle" id="subtitleText">جاري التحقق من الرابط...</p>
+    <div class="badge" id="ipBadge">جاري قراءة عنوان الشبكة...</div>
+
+    <div id="cameraSection" style="display:none;">
+      <div class="camera-box">
+        <video id="video" autoplay playsinline muted></video>
+      </div>
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <button id="retryCamBtn" class="secondary" style="display:none;" type="button">🔄 إعادة محاولة تشغيل الكاميرا</button>
+    <button id="actionBtn" style="display:none;" type="button" disabled>انتظر قليلاً...</button>
+    <button id="closeBtn" class="close-btn" style="display:none;" type="button">✔️ إغلاق والعودة للمحادثة</button>
+    <div id="statusMsg" class="msg"></div>
+  </div>
+
+  <script>
+    // الرابط الافتراضي للسكربت (يُحدّث تلقائياً من معامل api في الرابط عند الحاجة)
+    const DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbyAeGnI3DSpg0RejHX7D9t-pcxFR1IJLatemIvckoHHULtIBaGLWWRJs3EhwfSf1n8-/exec';
+
+    const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const TOKEN = (urlParams.get('token') || '').trim();
+    const API_URL = (urlParams.get('api') || DEFAULT_API_URL).trim();
+
+    let pageData = null;
+    let detectedIp = '';
+    let cameraStream = null;
+
+    const subtitleEl = document.getElementById('subtitleText');
+    const ipBadgeEl = document.getElementById('ipBadge');
+    const cameraSectionEl = document.getElementById('cameraSection');
+    const videoEl = document.getElementById('video');
+    const canvasEl = document.getElementById('canvas');
+    const retryCamBtn = document.getElementById('retryCamBtn');
+    const actionBtn = document.getElementById('actionBtn');
+    const closeBtn = document.getElementById('closeBtn');
+    const statusMsgEl = document.getElementById('statusMsg');
+
+    function showMessage(text, type) {
+      statusMsgEl.textContent = text;
+      statusMsgEl.className = 'msg ' + type;
+    }
+
+    function renderIpBadge(ip) {
+      ipBadgeEl.textContent = 'عنوان الشبكة الحالي: ';
+      const span = document.createElement('span');
+      span.className = 'ip-ltr';
+      span.textContent = ip;
+      ipBadgeEl.appendChild(span);
+    }
+
+    async function fetchWithTimeout(url, options, timeoutMs) {
+      const controller = new AbortController();
+      const timer = setTimeout(function() { controller.abort(); }, timeoutMs);
+      try {
+        const opts = Object.assign({}, options || {}, { signal: controller.signal });
+        return await fetch(url, opts);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function fetchPublicIp() {
+      const endpoints = [
+        { url: 'https://api.ipify.org?format=json', pick: d => d.ip },
+        { url: 'https://api64.ipify.org?format=json', pick: d => d.ip },
+        { url: 'https://ipwho.is/', pick: d => d.ip }
+      ];
+
+      for (const ep of endpoints) {
+        try {
+          const res = await fetchWithTimeout(ep.url, { cache: 'no-store' }, 5000);
+          if (!res.ok) continue;
+          const data = await res.json();
+          const ip = ep.pick(data);
+          if (ip) return String(ip).trim();
+        } catch (e) {}
+      }
+      return '';
+    }
+
+    async function validateSessionToken() {
+      if (!TOKEN) {
+        return { status: 'INVALID' };
+      }
+      const sep = API_URL.indexOf('?') === -1 ? '?' : '&';
+      const validateUrl = API_URL + sep + 'api=validate&token=' + encodeURIComponent(TOKEN);
+      const res = await fetchWithTimeout(validateUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        redirect: 'follow'
+      }, 15000);
+
+      if (!res.ok) {
+        throw new Error('HTTP ' + res.status);
+      }
+      return await res.json();
+    }
+
+    async function startLiveCamera() {
+      stopCamera();
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showMessage('هذا المتصفح لا يدعم تشغيل الكاميرا الحية. يرجى تحديث تطبيق تليجرام.', 'error');
+        return false;
+      }
+
+      try {
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'user' },
+            width: { ideal: 720 },
+            height: { ideal: 960 }
+          },
+          audio: false
+        });
+        videoEl.srcObject = cameraStream;
+        await videoEl.play();
+        retryCamBtn.style.display = 'none';
+        return true;
+      } catch (err) {
+        retryCamBtn.style.display = 'block';
+        showMessage(
+          'تعذّر تشغيل الكاميرا الحية.\nتأكد من السماح لتطبيق تليجرام باستخدام الكاميرا (من إعدادات الهاتف ← التطبيقات ← Telegram ← الأذونات ← الكاميرا) ثم اضغط «إعادة محاولة».',
+          'error'
+        );
+        return false;
+      }
+    }
+
+    function stopCamera() {
+      if (cameraStream) {
+        cameraStream.getTracks().forEach(function(track) { track.stop(); });
+        cameraStream = null;
+      }
+    }
+
+    function captureLivePhotoBase64() {
+      const vw = videoEl.videoWidth || 640;
+      const vh = videoEl.videoHeight || 480;
+      const maxWidth = 640;
+      const scale = vw > maxWidth ? (maxWidth / vw) : 1;
+
+      canvasEl.width = Math.round(vw * scale);
+      canvasEl.height = Math.round(vh * scale);
+
+      const ctx = canvasEl.getContext('2d');
+      ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+      return canvasEl.toDataURL('image/jpeg', 0.78);
+    }
+
+    retryCamBtn.addEventListener('click', async function() {
+      showMessage('جاري تشغيل الكاميرا...', 'info');
+      const ok = await startLiveCamera();
+      if (ok) {
+        statusMsgEl.className = 'msg';
+        actionBtn.disabled = false;
+      }
+    });
+
+    closeBtn.addEventListener('click', function() {
+      stopCamera();
+      if (tg) {
+        tg.close();
+      } else {
+        window.close();
+      }
+    });
+
+    async function initPage() {
+      try {
+        const results = await Promise.all([
+          validateSessionToken(),
+          fetchPublicIp()
+        ]);
+        pageData = results[0];
+        detectedIp = results[1];
+      } catch (err) {
+        subtitleEl.textContent = 'تعذّر الاتصال بالخادم';
+        ipBadgeEl.style.display = 'none';
+        showMessage('حدث خطأ أثناء الاتصال بالنظام. تأكد من الإنترنت وحاول مجدداً.', 'error');
+        return;
+      }
+
+      if (!pageData || pageData.status !== 'VALID') {
+        subtitleEl.textContent = 'الرابط غير صالح أو منتهي الصلاحية';
+        ipBadgeEl.style.display = 'none';
+        showMessage('انتهت صلاحية هذا الرابط أو تم استخدامه مسبقاً.\nاطلب رابطاً جديداً من البوت في تليجرام.', 'error');
+        closeBtn.style.display = 'block';
+        return;
+      }
+
+      const isNetworkUpdate = pageData.actionType === 'تحديث_الشبكة';
+      subtitleEl.textContent = isNetworkUpdate
+        ? 'اعتماد شبكة واي فاي المحطة (المدير)'
+        : pageData.empName + ' — تسجيل ' + pageData.actionType;
+
+      if (detectedIp) {
+        renderIpBadge(detectedIp);
+      } else {
+        ipBadgeEl.textContent = 'تعذّر قراءة عنوان الشبكة';
+        showMessage('تعذّر قراءة عنوان الإنترنت (IP). تأكد من الاتصال بواي فاي المحطة وأعد فتح الزر.', 'error');
+        return;
+      }
+
+      actionBtn.style.display = 'block';
+      actionBtn.onclick = handleSubmit;
+
+      if (isNetworkUpdate) {
+        actionBtn.textContent = '📶 اعتماد عنوان الشبكة الحالي';
+        actionBtn.disabled = false;
+        return;
+      }
+
+      actionBtn.textContent = '📷 التقاط الصورة وتأكيد الـ ' + pageData.actionType;
+      cameraSectionEl.style.display = 'block';
+
+      const camOk = await startLiveCamera();
+      if (camOk) {
+        actionBtn.disabled = false;
+      }
+    }
+
+    async function handleSubmit() {
+      const isNetworkUpdate = pageData.actionType === 'تحديث_الشبكة';
+      let imageBase64 = '';
+
+      if (!isNetworkUpdate) {
+        if (!videoEl.videoWidth) {
+          showMessage('انتظر ثانية حتى تظهر صورتك في الكاميرا ثم اضغط مجدداً.', 'info');
+          return;
+        }
+        imageBase64 = captureLivePhotoBase64();
+      }
+
+      actionBtn.disabled = true;
+      showMessage(isNetworkUpdate ? 'جاري حفظ عنوان الشبكة...' : 'جاري فحص الصورة وتسجيل الحركة...', 'info');
+
+      try {
+        const sep = API_URL.indexOf('?') === -1 ? '?' : '&';
+        const submitUrl = API_URL + sep + 'api=submit';
+
+        // نستخدم text/plain لتفادي طلب CORS Preflight غير المدعوم في Apps Script
+        const res = await fetchWithTimeout(submitUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            token: TOKEN,
+            ip: detectedIp,
+            imageBase64: imageBase64
+          }),
+          redirect: 'follow'
+        }, 30000);
+
+        const data = await res.json();
+        if (data && data.success) {
+          stopCamera();
+          cameraSectionEl.style.display = 'none';
+          retryCamBtn.style.display = 'none';
+          actionBtn.style.display = 'none';
+          closeBtn.style.display = 'block';
+          showMessage(data.message, 'success');
+        } else {
+          showMessage((data && data.message) ? data.message : 'فشلت العملية، حاول مجدداً.', 'error');
+          actionBtn.disabled = false;
+        }
+      } catch (err) {
+        showMessage('حدث خطأ في الاتصال بالخادم، يرجى المحاولة مرة أخرى.', 'error');
+        actionBtn.disabled = false;
+      }
+    }
+
+    window.addEventListener('beforeunload', stopCamera);
+    initPage();
+  </script>
+</body>
+</html>
