@@ -30,18 +30,22 @@
     .subtitle { margin: 0 0 14px; font-size: 14px; color: #64748b; }
     .badge {
       display: inline-block;
-      padding: 6px 12px;
+      padding: 8px 14px;
       border-radius: 999px;
       font-size: 13px;
       background: #e0f2fe;
       color: #0369a1;
       margin-bottom: 14px;
+      line-height: 1.5;
     }
-    .ip-ltr {
+    .badge.ok { background: #dcfce7; color: #166534; }
+    .badge.err { background: #fee2e2; color: #991b1b; }
+    .coords-ltr {
       direction: ltr;
       unicode-bidi: isolate;
       display: inline-block;
       font-weight: bold;
+      font-size: 12px;
     }
     .camera-box {
       position: relative;
@@ -92,7 +96,7 @@
   <div class="card">
     <h2>محطة وادي رسيان للمياه</h2>
     <p class="subtitle" id="subtitleText">جاري التحقق من الرابط...</p>
-    <div class="badge" id="ipBadge">جاري قراءة عنوان الشبكة...</div>
+    <div class="badge" id="locBadge">📍 جاري تحديد موقعك الجغرافي (GPS)...</div>
 
     <div id="cameraSection" style="display:none;">
       <div class="camera-box">
@@ -101,6 +105,7 @@
       <canvas id="canvas"></canvas>
     </div>
 
+    <button id="retryLocBtn" class="secondary" style="display:none;" type="button">📍 إعادة تحديد الموقع الجغرافي</button>
     <button id="retryCamBtn" class="secondary" style="display:none;" type="button">🔄 إعادة محاولة تشغيل الكاميرا</button>
     <button id="actionBtn" style="display:none;" type="button" disabled>انتظر قليلاً...</button>
     <button id="closeBtn" class="close-btn" style="display:none;" type="button">✔️ إغلاق والعودة للمحادثة</button>
@@ -108,7 +113,6 @@
   </div>
 
   <script>
-    // الرابط الافتراضي للسكربت (يُحدّث تلقائياً من معامل api في الرابط عند الحاجة)
     const DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbyAeGnI3DSpg0RejHX7D9t-pcxFR1IJLatemIvckoHHULtIBaGLWWRJs3EhwfSf1n8-/exec';
 
     const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
@@ -122,14 +126,17 @@
     const API_URL = (urlParams.get('api') || DEFAULT_API_URL).trim();
 
     let pageData = null;
-    let detectedIp = '';
+    let detectedLocation = null;
     let cameraStream = null;
+    let cameraReady = false;
+    let isLocationUpdate = false;
 
     const subtitleEl = document.getElementById('subtitleText');
-    const ipBadgeEl = document.getElementById('ipBadge');
+    const locBadgeEl = document.getElementById('locBadge');
     const cameraSectionEl = document.getElementById('cameraSection');
     const videoEl = document.getElementById('video');
     const canvasEl = document.getElementById('canvas');
+    const retryLocBtn = document.getElementById('retryLocBtn');
     const retryCamBtn = document.getElementById('retryCamBtn');
     const actionBtn = document.getElementById('actionBtn');
     const closeBtn = document.getElementById('closeBtn');
@@ -140,12 +147,32 @@
       statusMsgEl.className = 'msg ' + type;
     }
 
-    function renderIpBadge(ip) {
-      ipBadgeEl.textContent = 'عنوان الشبكة الحالي: ';
-      const span = document.createElement('span');
-      span.className = 'ip-ltr';
-      span.textContent = ip;
-      ipBadgeEl.appendChild(span);
+    function clearMessage() {
+      statusMsgEl.textContent = '';
+      statusMsgEl.className = 'msg';
+    }
+
+    function updateActionButtonState() {
+      if (!pageData || pageData.status !== 'VALID') {
+        actionBtn.disabled = true;
+        return;
+      }
+      if (isLocationUpdate) {
+        actionBtn.disabled = !detectedLocation;
+      } else {
+        actionBtn.disabled = !(detectedLocation && cameraReady);
+      }
+    }
+
+    function renderLocationBadge(loc) {
+      locBadgeEl.className = 'badge ok';
+      const acc = Math.round(loc.accuracy || 0);
+      locBadgeEl.textContent = '📍 تم تحديد الموقع (الدقة: ±' + acc + ' متر) ';
+      const coordsSpan = document.createElement('span');
+      coordsSpan.className = 'coords-ltr';
+      coordsSpan.textContent = '(' + loc.lat.toFixed(5) + ', ' + loc.lng.toFixed(5) + ')';
+      locBadgeEl.appendChild(document.createElement('br'));
+      locBadgeEl.appendChild(coordsSpan);
     }
 
     async function fetchWithTimeout(url, options, timeoutMs) {
@@ -159,23 +186,66 @@
       }
     }
 
-    async function fetchPublicIp() {
-      const endpoints = [
-        { url: 'https://api.ipify.org?format=json', pick: d => d.ip },
-        { url: 'https://api64.ipify.org?format=json', pick: d => d.ip },
-        { url: 'https://ipwho.is/', pick: d => d.ip }
-      ];
+    function requestGpsPosition() {
+      return new Promise(function(resolve, reject) {
+        if (!navigator.geolocation) {
+          reject({ code: 0, message: 'هذا المتصفح لا يدعم خدمة الموقع الجغرافي (GPS).' });
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(
+          function(pos) {
+            resolve({
+              lat: pos.coords.latitude,
+              lng: pos.coords.longitude,
+              accuracy: pos.coords.accuracy || 0
+            });
+          },
+          function(err) {
+            reject(err);
+          },
+          {
+            enableHighAccuracy: true,
+            timeout: 18000,
+            maximumAge: 0
+          }
+        );
+      });
+    }
 
-      for (const ep of endpoints) {
-        try {
-          const res = await fetchWithTimeout(ep.url, { cache: 'no-store' }, 5000);
-          if (!res.ok) continue;
-          const data = await res.json();
-          const ip = ep.pick(data);
-          if (ip) return String(ip).trim();
-        } catch (e) {}
+    async function loadCurrentLocation() {
+      detectedLocation = null;
+      updateActionButtonState();
+      locBadgeEl.className = 'badge';
+      locBadgeEl.textContent = '📍 جاري تحديد موقعك الجغرافي (GPS)...';
+      retryLocBtn.style.display = 'none';
+
+      try {
+        const loc = await requestGpsPosition();
+        detectedLocation = loc;
+        renderLocationBadge(loc);
+        // نعرض زر التحديث إذا كانت الدقة ضعيفة (أكبر من 60 متر) ليتمكن المستخدم من تحسينها
+        if (loc.accuracy > 60) {
+          retryLocBtn.textContent = '🔄 تحسين دقة الموقع الجغرافي';
+          retryLocBtn.style.display = 'block';
+        }
+        updateActionButtonState();
+        return true;
+      } catch (err) {
+        locBadgeEl.className = 'badge err';
+        locBadgeEl.textContent = '📍 تعذّر تحديد الموقع الجغرافي';
+        retryLocBtn.textContent = '📍 إعادة تحديد الموقع الجغرافي';
+        retryLocBtn.style.display = 'block';
+
+        let errText = 'تعذّر قراءة موقعك الجغرافي (GPS). تأكد من تشغيل خدمة الموقع في الهاتف ثم اضغط «إعادة تحديد الموقع».';
+        if (err && err.code === 1) {
+          errText = 'تم رفض إذن الموقع الجغرافي.\nيرجى السماح لتطبيق تليجرام بالوصول إلى الموقع (من إعدادات الهاتف ← التطبيقات ← Telegram ← الأذونات ← الموقع) ثم اضغط «إعادة تحديد الموقع».';
+        } else if (err && err.code === 3) {
+          errText = 'انتهت مهلة التقاط إشارة الـ GPS.\nتأكد من تفعيل الموقع واقترب قليلاً من نافذة أو مكان مفتوح ثم اضغط «إعادة تحديد الموقع».';
+        }
+        showMessage(errText, 'error');
+        updateActionButtonState();
+        return false;
       }
-      return '';
     }
 
     async function validateSessionToken() {
@@ -198,6 +268,9 @@
 
     async function startLiveCamera() {
       stopCamera();
+      cameraReady = false;
+      updateActionButtonState();
+
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         showMessage('هذا المتصفح لا يدعم تشغيل الكاميرا الحية. يرجى تحديث تطبيق تليجرام.', 'error');
         return false;
@@ -214,7 +287,9 @@
         });
         videoEl.srcObject = cameraStream;
         await videoEl.play();
+        cameraReady = true;
         retryCamBtn.style.display = 'none';
+        updateActionButtonState();
         return true;
       } catch (err) {
         retryCamBtn.style.display = 'block';
@@ -222,6 +297,7 @@
           'تعذّر تشغيل الكاميرا الحية.\nتأكد من السماح لتطبيق تليجرام باستخدام الكاميرا (من إعدادات الهاتف ← التطبيقات ← Telegram ← الأذونات ← الكاميرا) ثم اضغط «إعادة محاولة».',
           'error'
         );
+        updateActionButtonState();
         return false;
       }
     }
@@ -231,6 +307,7 @@
         cameraStream.getTracks().forEach(function(track) { track.stop(); });
         cameraStream = null;
       }
+      cameraReady = false;
     }
 
     function captureLivePhotoBase64() {
@@ -247,12 +324,16 @@
       return canvasEl.toDataURL('image/jpeg', 0.78);
     }
 
+    retryLocBtn.addEventListener('click', async function() {
+      clearMessage();
+      await loadCurrentLocation();
+    });
+
     retryCamBtn.addEventListener('click', async function() {
       showMessage('جاري تشغيل الكاميرا...', 'info');
       const ok = await startLiveCamera();
-      if (ok) {
-        statusMsgEl.className = 'msg';
-        actionBtn.disabled = false;
+      if (ok && detectedLocation) {
+        clearMessage();
       }
     });
 
@@ -267,63 +348,54 @@
 
     async function initPage() {
       try {
-        const results = await Promise.all([
-          validateSessionToken(),
-          fetchPublicIp()
-        ]);
-        pageData = results[0];
-        detectedIp = results[1];
+        pageData = await validateSessionToken();
       } catch (err) {
         subtitleEl.textContent = 'تعذّر الاتصال بالخادم';
-        ipBadgeEl.style.display = 'none';
+        locBadgeEl.style.display = 'none';
         showMessage('حدث خطأ أثناء الاتصال بالنظام. تأكد من الإنترنت وحاول مجدداً.', 'error');
         return;
       }
 
       if (!pageData || pageData.status !== 'VALID') {
         subtitleEl.textContent = 'الرابط غير صالح أو منتهي الصلاحية';
-        ipBadgeEl.style.display = 'none';
+        locBadgeEl.style.display = 'none';
         showMessage('انتهت صلاحية هذا الرابط أو تم استخدامه مسبقاً.\nاطلب رابطاً جديداً من البوت في تليجرام.', 'error');
         closeBtn.style.display = 'block';
         return;
       }
 
-      const isNetworkUpdate = pageData.actionType === 'تحديث_الشبكة';
-      subtitleEl.textContent = isNetworkUpdate
-        ? 'اعتماد شبكة واي فاي المحطة (المدير)'
+      isLocationUpdate = (pageData.actionType === 'تحديث_الموقع' || pageData.actionType === 'تحديث_الشبكة');
+      subtitleEl.textContent = isLocationUpdate
+        ? 'اعتماد الموقع الجغرافي للمحطة (المدير)'
         : pageData.empName + ' — تسجيل ' + pageData.actionType;
-
-      if (detectedIp) {
-        renderIpBadge(detectedIp);
-      } else {
-        ipBadgeEl.textContent = 'تعذّر قراءة عنوان الشبكة';
-        showMessage('تعذّر قراءة عنوان الإنترنت (IP). تأكد من الاتصال بواي فاي المحطة وأعد فتح الزر.', 'error');
-        return;
-      }
 
       actionBtn.style.display = 'block';
       actionBtn.onclick = handleSubmit;
 
-      if (isNetworkUpdate) {
-        actionBtn.textContent = '📶 اعتماد عنوان الشبكة الحالي';
-        actionBtn.disabled = false;
+      if (isLocationUpdate) {
+        actionBtn.textContent = '📍 اعتماد موقع المحطة الحالي';
+        await loadCurrentLocation();
         return;
       }
 
       actionBtn.textContent = '📷 التقاط الصورة وتأكيد الـ ' + pageData.actionType;
       cameraSectionEl.style.display = 'block';
 
-      const camOk = await startLiveCamera();
-      if (camOk) {
-        actionBtn.disabled = false;
-      }
+      await Promise.all([
+        loadCurrentLocation(),
+        startLiveCamera()
+      ]);
     }
 
     async function handleSubmit() {
-      const isNetworkUpdate = pageData.actionType === 'تحديث_الشبكة';
-      let imageBase64 = '';
+      if (!detectedLocation) {
+        showMessage('يرجى تحديد موقعك الجغرافي (GPS) أولاً.', 'error');
+        retryLocBtn.style.display = 'block';
+        return;
+      }
 
-      if (!isNetworkUpdate) {
+      let imageBase64 = '';
+      if (!isLocationUpdate) {
         if (!videoEl.videoWidth) {
           showMessage('انتظر ثانية حتى تظهر صورتك في الكاميرا ثم اضغط مجدداً.', 'info');
           return;
@@ -332,19 +404,21 @@
       }
 
       actionBtn.disabled = true;
-      showMessage(isNetworkUpdate ? 'جاري حفظ عنوان الشبكة...' : 'جاري فحص الصورة وتسجيل الحركة...', 'info');
+      retryLocBtn.disabled = true;
+      showMessage(isLocationUpdate ? 'جاري حفظ إحداثيات المحطة...' : 'جاري التحقق من الموقع وفحص الصورة...', 'info');
 
       try {
         const sep = API_URL.indexOf('?') === -1 ? '?' : '&';
         const submitUrl = API_URL + sep + 'api=submit';
 
-        // نستخدم text/plain لتفادي طلب CORS Preflight غير المدعوم في Apps Script
         const res = await fetchWithTimeout(submitUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
             token: TOKEN,
-            ip: detectedIp,
+            lat: detectedLocation.lat,
+            lng: detectedLocation.lng,
+            accuracy: detectedLocation.accuracy,
             imageBase64: imageBase64
           }),
           redirect: 'follow'
@@ -354,17 +428,31 @@
         if (data && data.success) {
           stopCamera();
           cameraSectionEl.style.display = 'none';
+          retryLocBtn.style.display = 'none';
           retryCamBtn.style.display = 'none';
           actionBtn.style.display = 'none';
           closeBtn.style.display = 'block';
           showMessage(data.message, 'success');
         } else {
           showMessage((data && data.message) ? data.message : 'فشلت العملية، حاول مجدداً.', 'error');
-          actionBtn.disabled = false;
+          if (data && data.tokenInvalidated) {
+            stopCamera();
+            cameraSectionEl.style.display = 'none';
+            retryLocBtn.style.display = 'none';
+            retryCamBtn.style.display = 'none';
+            actionBtn.style.display = 'none';
+            closeBtn.style.display = 'block';
+          } else {
+            retryLocBtn.textContent = '🔄 إعادة تحديد الموقع الجغرافي';
+            retryLocBtn.style.display = 'block';
+            retryLocBtn.disabled = false;
+            updateActionButtonState();
+          }
         }
       } catch (err) {
         showMessage('حدث خطأ في الاتصال بالخادم، يرجى المحاولة مرة أخرى.', 'error');
-        actionBtn.disabled = false;
+        retryLocBtn.disabled = false;
+        updateActionButtonState();
       }
     }
 
